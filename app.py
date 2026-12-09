@@ -23,17 +23,22 @@ app = FastAPI(title="AI Summarizer Pro", version="7.0")
 # 📌 MODEL
 # ================================
 
-# 📌 Using a single general-purpose model for both dialogue and
-# paragraph/PDF input, to keep the app simple (one model to load, one
-# model to explain/debug). facebook/bart-large-cnn is a BART-large model
-# fine-tuned on CNN/DailyMail news articles — it's the standard,
-# well-tested choice for general document/paragraph summarization, and
-# handles short dialogue-style input reasonably well too. Downloaded from
-# the Hub on first startup (~1.6GB, cached after that).
-MODEL_NAME = "facebook/bart-large-cnn"
+# 📌 Switched to your own fine-tuned T5-base checkpoint, trained on a
+# 10,000-example dataset and hosted in a separate HF Model repo (not
+# inside the Space itself — Spaces have a 1GB storage cap, Model repos
+# don't). This replaces the pretrained Pegasus/BART checkpoints used
+# earlier today for testing/comparison purposes.
+MODEL_NAME = "shubhamsaini21/text-summarizer-t5"
+# 📌 The uploaded files (config.json, model.safetensors, etc.) live in a
+# "saved_summary_model" subfolder inside the repo, not at its root — the
+# repo's file browser URL confirms this (.../tree/main/saved_summary_model).
+# from_pretrained() looks at the repo ROOT by default, which is why it
+# couldn't find config.json and threw "Unrecognized model". subfolder=
+# tells it to look one level deeper instead.
+MODEL_SUBFOLDER = "saved_summary_model"
 
-model = AutoModelForSeq2SeqLM.from_pretrained(MODEL_NAME)
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+model = AutoModelForSeq2SeqLM.from_pretrained(MODEL_NAME, subfolder=MODEL_SUBFOLDER)
+tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, subfolder=MODEL_SUBFOLDER)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 model.to(device)
@@ -66,11 +71,20 @@ def clean_summary(text):
     URL-like fragment (e.g. '..org.uk/Some-Made-Up-Path.') that wasn't in
     the source text at all. Strips just that fragment, keeping the real
     word/sentence before it intact.
+
+    Also handles Pegasus's `<n>` token: Pegasus was trained to emit `<n>`
+    as an internal newline marker between summary sentences, and
+    skip_special_tokens=True doesn't strip it because it isn't registered
+    as a special token in this checkpoint's tokenizer config. Convert it
+    to a real newline so it renders correctly instead of leaking into
+    the output as literal text.
     """
+    text = text.replace("<n>", "\n")
     text = re.sub(r"\.{1,2}(?:[\w-]*\.)?(?:com|org|net|gov|edu|co|uk|io)(?:\.\w+)?/[\w\-/]*\.?", ".", text)
-    text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"\s+([.,])", r"\1", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" +([.,])", r"\1", text)
     text = re.sub(r"\.{2,}", ".", text)
+    text = re.sub(r"\n{2,}", "\n", text)
     return text.strip()
 
 # ================================
@@ -78,11 +92,13 @@ def clean_summary(text):
 # ================================
 
 def build_prompt(text, mode):
-    # 📌 The old T5 checkpoint was trained to respond to instruction-style
-    # prefixes like "summarize briefly:". BART-SAMSum was NOT trained that
-    # way — it expects the raw dialogue/text with no prefix, and adding one
-    # would just confuse it. Mode is now handled via generation length in
-    # summarize_text() instead of via the prompt text.
+    # 📌 Checked the actual training CSVs (samsum-train/test/validation).
+    # This is the SAMSum dataset — the `dialogue` column is fed to the
+    # model directly with NO prefix at all (unlike the original repo's
+    # T5 checkpoint, which did expect "summarize: "-style prefixes).
+    # Adding a prefix here would put the model in a format it never saw
+    # during training. Mode still isn't controlled via the prompt text —
+    # see the length scaling in summarize_text() instead.
     return text
 
 # ================================
@@ -134,40 +150,69 @@ def summarize_text(text, mode="detailed"):
         inputs["input_ids"],
         max_length=dynamic_max,
         min_length=dynamic_min,
+        # 📌 Reset to a plain beam-search baseline for the new fine-tuned
+        # model. The sampling + encoder_repetition_penalty combo was
+        # specifically tuned to fix Pegasus's tendency to copy source
+        # sentences verbatim — that's a trait of THAT checkpoint's
+        # pretraining, not a universal fix. Your own model was fine-tuned
+        # on your own data and may not have the same behavior at all, so
+        # starting from a clean, standard baseline avoids carrying over
+        # settings tuned for a different model's specific quirks. Test
+        # first, then we tune based on what THIS model actually does.
         num_beams=4,
         length_penalty=1.0,
         no_repeat_ngram_size=3,
-        early_stopping=True
+        early_stopping=True,
     )
 
     return clean_summary(tokenizer.decode(outputs[0], skip_special_tokens=True))
 
 # ================================
-# 📌 CHUNKING
+# 📌 Token Based CHUNKING
 # ================================
 
-def split_text(text, chunk_size=400):
-    # 📌 Split on sentence boundaries first, then group sentences into
-    # chunks close to chunk_size words. The old version split on raw word
-    # count, which could cut a sentence in half between two chunks and
-    # confuse the model.
-    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+def split_text(text, chunk_size=450, overlap=50):
+    """
+    Split long text into token-based chunks.
+
+    chunk_size:
+        Maximum number of tokens in each chunk.
+        We use 450 instead of 512 to leave some room
+        for special tokens.
+
+    overlap:
+        Number of tokens repeated between consecutive chunks.
+        This helps preserve context when a sentence/topic
+        crosses a chunk boundary.
+    """
+
+    # Tokenize the complete text WITHOUT truncating
+    token_ids = tokenizer(
+        text,
+        truncation=False,
+        add_special_tokens=False
+    )["input_ids"]
 
     chunks = []
-    current_chunk = []
-    current_len = 0
 
-    for sentence in sentences:
-        sentence_len = len(sentence.split())
-        if current_len + sentence_len > chunk_size and current_chunk:
-            chunks.append(" ".join(current_chunk))
-            current_chunk = []
-            current_len = 0
-        current_chunk.append(sentence)
-        current_len += sentence_len
+    start = 0
 
-    if current_chunk:
-        chunks.append(" ".join(current_chunk))
+    while start < len(token_ids):
+
+        # Take one chunk
+        end = start + chunk_size
+        chunk_ids = token_ids[start:end]
+
+        # Convert tokens back to text
+        chunk_text = tokenizer.decode(
+            chunk_ids,
+            skip_special_tokens=True
+        )
+
+        chunks.append(chunk_text)
+
+        # Move forward, keeping some overlap
+        start = end - overlap
 
     return chunks
 
@@ -183,8 +228,24 @@ def summarize_large_text(text, mode):
     for chunk in chunks:
         summaries.append(summarize_text(chunk, mode))
 
-    combined = " ".join(summaries)
+    # 📌 A single chunk needs no combining. A small number of chunks
+    # (typical for a multi-paragraph article) are joined directly instead
+    # of being re-summarized: this model was fine-tuned on SAMSum, where
+    # target summaries are almost always ONE short, single-topic
+    # sentence. Running the already-summarized chunks through the model
+    # again was collapsing multiple distinct topics down to just the
+    # most prominent one — undoing the coverage the chunking step had
+    # just achieved. Joining avoids that extra lossy pass.
+    # For genuinely large documents (many chunks, e.g. a 90-page report),
+    # a flat join of dozens of chunk summaries wouldn't be a "summary"
+    # anymore, so those still get one further compression pass.
+    if len(summaries) == 1:
+        return summaries[0]
 
+    if len(summaries) <= 4:
+        return clean_summary(" ".join(summaries))
+
+    combined = " ".join(summaries)
     return summarize_text(combined, mode)
 
 # ================================
@@ -254,8 +315,14 @@ def is_summarizable(text):
 
 @app.post("/summarize/")
 async def summarize(data: DialogueInput):
+    # 📌 Now routes through summarize_large_text() instead of calling
+    # summarize_text() directly. Previously only the PDF endpoint got
+    # chunking/map-reduce treatment, so pasted text of the same length
+    # as a PDF's content behaved differently (worse coverage) for no
+    # good reason. Short input still hits the single-chunk shortcut in
+    # summarize_large_text(), so this doesn't change dialogue behavior.
     return {
-        "summary": summarize_text(data.dialogue, data.mode)
+        "summary": summarize_large_text(data.dialogue, data.mode)
     }
 
 # ================================
