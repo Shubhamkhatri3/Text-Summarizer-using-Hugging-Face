@@ -1,7 +1,9 @@
 fastapi
-uvicorn
+uvicorn[standard]
 transformers
 torch
 jinja2
 python-multipart
 PyPDF2
+sentencepiece
+protobuf
